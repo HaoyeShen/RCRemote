@@ -17,6 +17,8 @@ Windows x64 supports controller, host and relay roles. Linux x64 and macOS on Ap
 
 复制连接码到 Windows、Linux 或另一台 Mac 的 RCRemote 主控端。被控端共享主显示器和键鼠，一次接受一个会话。点「停止共享」可立即撤销连接码并结束会话。中继会话断开后，重新开始共享会生成新连接码。Mac 作为主控端时，可继续粘贴 Windows 被控端的直连或中继连接码。
 
+Mac 主屏以未压缩的 BGRA 像素发送，保留屏幕比例，最高 3840×2160。可在主控端的帧率菜单选择 120 FPS。4K、120 FPS 下每帧都更新全屏时，仅像素数据约需 31.9 Gbit/s。静态画面只在会话开始或恢复时发送整帧，其余时间发送发生变化的区域。
+
 ```sh
 MACOSX_DEPLOYMENT_TARGET=12.0 cargo test --locked -p rcr --lib macos_host
 ```

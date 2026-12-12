@@ -1,4 +1,4 @@
-use super::{Desktop, Input, InputSink};
+use super::{Desktop, Input, InputSink, MAX_FPS, MAX_HEIGHT, MAX_WIDTH};
 use crate::tr;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -32,7 +32,12 @@ impl Display {
 extern "C" {
     fn rcr_macos_host_permissions(request: bool) -> i32;
     fn rcr_macos_privacy_settings(input: bool);
-    fn rcr_macos_capture_start(display: *mut Display) -> *mut c_void;
+    fn rcr_macos_capture_start(
+        display: *mut Display,
+        max_width: u16,
+        max_height: u16,
+        max_fps: u32,
+    ) -> *mut c_void;
     fn rcr_macos_capture_read(
         handle: *mut c_void,
         pixels: *mut u8,
@@ -94,13 +99,15 @@ impl Capture {
     pub(super) fn start() -> Result<Self, String> {
         permissions(false).map_err(|permission| permission.message())?;
         let mut display = Display::default();
-        let handle =
-            NonNull::new(unsafe { rcr_macos_capture_start(&mut display) }).ok_or_else(|| {
-                tr!(
-                    "无法开始采集 Mac 主显示器。",
-                    "Could not start capturing the Mac primary display."
-                )
-            })?;
+        let handle = NonNull::new(unsafe {
+            rcr_macos_capture_start(&mut display, MAX_WIDTH, MAX_HEIGHT, MAX_FPS)
+        })
+        .ok_or_else(|| {
+            tr!(
+                "无法开始采集 Mac 主显示器。",
+                "Could not start capturing the Mac primary display."
+            )
+        })?;
         Ok(Self { handle, display })
     }
 }

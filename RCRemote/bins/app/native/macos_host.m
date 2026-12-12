@@ -79,7 +79,8 @@ void rcr_macos_privacy_settings(bool input) {
     }
 }
 
-void *rcr_macos_capture_start(RCRDisplay *display) {
+void *rcr_macos_capture_start(RCRDisplay *display, uint16_t maxWidth, uint16_t maxHeight,
+                              uint32_t maxFps) {
     @autoreleasepool {
         if (@available(macOS 12.3, *)) {
             // Keep the existing controller launchable on macOS 12.0–12.2.
@@ -115,10 +116,17 @@ void *rcr_macos_capture_start(RCRDisplay *display) {
             }
             if (!mainDisplay) return NULL;
             CGRect bounds = CGDisplayBounds(displayID);
-            if (CGRectIsEmpty(bounds) || mainDisplay.width < 2 || mainDisplay.height < 2) return NULL;
-            double scale = fmin(1.0, fmin(1600.0 / mainDisplay.width, 900.0 / mainDisplay.height));
-            uint16_t width = MAX(2, (uint16_t)floor(mainDisplay.width * scale) & ~1u);
-            uint16_t height = MAX(2, (uint16_t)floor(mainDisplay.height * scale) & ~1u);
+            if (CGRectIsEmpty(bounds)) return NULL;
+            // Capture backing pixels on Retina displays. Pointer coordinates
+            // still map to the logical bounds reported by Core Graphics.
+            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
+            size_t pixelWidth = mode ? CGDisplayModeGetPixelWidth(mode) : mainDisplay.width;
+            size_t pixelHeight = mode ? CGDisplayModeGetPixelHeight(mode) : mainDisplay.height;
+            if (mode) CGDisplayModeRelease(mode);
+            if (pixelWidth < 2 || pixelHeight < 2) return NULL;
+            double scale = fmin(1.0, fmin((double)maxWidth / pixelWidth, (double)maxHeight / pixelHeight));
+            uint16_t width = MAX(2, (uint16_t)floor(pixelWidth * scale));
+            uint16_t height = MAX(2, (uint16_t)floor(pixelHeight * scale));
 
             RCRCapture *capture = [RCRCapture new];
             capture->condition = [NSCondition new];
@@ -132,7 +140,7 @@ void *rcr_macos_capture_start(RCRDisplay *display) {
             config.width = width;
             config.height = height;
             config.pixelFormat = kCVPixelFormatType_32BGRA;
-            config.minimumFrameInterval = CMTimeMake(1, 20);
+            config.minimumFrameInterval = CMTimeMake(1, (int32_t)maxFps);
             config.queueDepth = 3;
             config.showsCursor = YES;
             Class streamClass = NSClassFromString(@"SCStream");
@@ -196,8 +204,13 @@ int rcr_macos_capture_read(void *handle, uint8_t *pixels, size_t width, size_t h
                     const uint8_t *source = CVPixelBufferGetBaseAddress(buffer);
                     size_t stride = CVPixelBufferGetBytesPerRow(buffer);
                     if (source && stride >= width * 4) {
-                        for (size_t row = 0; row < height; row++) {
-                            memcpy(pixels + row * width * 4, source + row * stride, width * 4);
+                        size_t rowBytes = width * 4;
+                        if (stride == rowBytes) {
+                            memcpy(pixels, source, rowBytes * height);
+                        } else {
+                            for (size_t row = 0; row < height; row++) {
+                                memcpy(pixels + row * rowBytes, source + row * stride, rowBytes);
+                            }
                         }
                         result = 1;
                     }

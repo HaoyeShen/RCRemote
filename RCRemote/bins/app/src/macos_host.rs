@@ -13,6 +13,7 @@ use rcremote::proto::{Frame, MsgType, Reader, Writer};
 use rcremote::quic::{self, Admission, Listener, QuicTransport};
 use rcremote::transport::{ConnectAttempt, TransportKind};
 use rcremote::{conncode, nat, relay, session, util};
+use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,9 +21,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const EPOCH: u32 = 1;
-const MAX_FPS: u32 = 20;
+const MAX_WIDTH: u16 = 3840;
+const MAX_HEIGHT: u16 = 2160;
+const MAX_FPS: u32 = 120;
+const DEFAULT_FPS: u32 = 30;
 const POLL: Duration = Duration::from_millis(150);
-const KEYFRAME_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Default)]
 pub(crate) struct Status {
@@ -249,7 +252,7 @@ fn stream(
     screen
         .u16(width)
         .u16(height)
-        .u8(codec::FMT_RGB565)
+        .u8(codec::FMT_BGRA)
         .u16(0)
         .u8(1)
         .str("Mac primary display")
@@ -271,12 +274,12 @@ fn stream(
     let (reader, writer) = conn.into_split();
     let video = writer.video_sender().ok_or("QUIC video is unavailable")?;
     let writer = Mutex::new(writer);
-    let encoder = Encoder::new(width, height);
+    let stream = VideoStream { width, height };
     let state = Controls::default();
     let input = desktop.input();
     thread::scope(|scope| {
         let controls = scope.spawn(|| receive_controls(reader, &writer, &state, attempt, input));
-        let result = encoder.run(&video, &mut desktop, &state, attempt);
+        let result = stream.run(&video, &mut desktop, &state, attempt);
         state.done.store(true, Ordering::Release);
         writer.lock().unwrap().shutdown();
         let _ = controls.join();
@@ -295,7 +298,7 @@ impl Default for Controls {
         Self {
             done: AtomicBool::new(false),
             keyframe: AtomicBool::new(true),
-            fps: AtomicU32::new(MAX_FPS),
+            fps: AtomicU32::new(DEFAULT_FPS),
         }
     }
 }
@@ -336,7 +339,7 @@ fn receive_controls(
             Some(MsgType::SetQuality) => {
                 if payload.u32().is_ok() {
                     state.fps.store(
-                        payload.u32().unwrap_or(MAX_FPS).clamp(1, MAX_FPS),
+                        payload.u32().unwrap_or(DEFAULT_FPS).clamp(1, MAX_FPS),
                         Ordering::Relaxed,
                     );
                 }
@@ -412,41 +415,41 @@ fn decode_input(kind: MsgType, mut payload: Reader<'_>) -> Result<Option<Input>,
     Ok((payload.remaining() == 0).then_some(input))
 }
 
-struct Encoder {
+struct VideoStream {
     width: u16,
     height: u16,
-    frame_id: u32,
-    previous: Vec<u8>,
-    packed: Vec<u8>,
 }
 
-impl Encoder {
-    fn new(width: u16, height: u16) -> Self {
-        Self {
-            width,
-            height,
-            frame_id: 1,
-            previous: Vec::new(),
-            packed: Vec::new(),
-        }
-    }
+struct Update<'a> {
+    begin: FrameBegin,
+    tiles: Vec<TileDesc>,
+    payload: Cow<'a, [u8]>,
+}
 
+impl VideoStream {
     fn run(
-        mut self,
+        &self,
         video: &quic::video::Sender,
         desktop: &mut impl Desktop,
         state: &Controls,
         attempt: &ConnectAttempt,
     ) -> Result<(), String> {
-        let mut pixels = vec![0; usize::from(self.width) * usize::from(self.height) * 4];
-        let mut last_keyframe = None::<Instant>;
-        let mut last_sent = None::<Instant>;
-        let mut usable_frame = false;
+        let size = usize::from(self.width) * usize::from(self.height) * 4;
+        let mut pixels = vec![0; size];
+        let mut previous = vec![0; size];
+        let mut pending = false;
+        let mut last_attempt = None::<Instant>;
         let started = Instant::now();
+        let mut frame_id = 1u32;
         while !state.done.load(Ordering::Acquire) && !attempt.is_cancelled() {
-            let fresh = desktop.read(&mut pixels)?;
-            usable_frame |= fresh;
-            if !usable_frame {
+            let interval = Duration::from_secs(1) / state.fps.load(Ordering::Relaxed);
+            if let Some(wait) = last_attempt.and_then(|time| interval.checked_sub(time.elapsed())) {
+                // The capture callback keeps only the newest buffer while we wait.
+                thread::sleep(wait.min(POLL));
+                continue;
+            }
+            pending |= desktop.read(&mut pixels)?;
+            if !pending && last_attempt.is_none() {
                 if started.elapsed() > Duration::from_secs(5) {
                     return Err(tr!(
                         "未收到 Mac 屏幕画面。",
@@ -456,38 +459,39 @@ impl Encoder {
                 }
                 continue;
             }
-            let interval = Duration::from_secs(1) / state.fps.load(Ordering::Relaxed);
-            if last_sent.is_some_and(|time| time.elapsed() < interval) {
-                // Preserve the newest capture in pixels until the next send slot.
+
+            let requested_key = state.keyframe.swap(false, Ordering::AcqRel);
+            let recovery = video.needs_keyframe() || requested_key;
+            if !pending && !recovery {
                 continue;
             }
-            let key = state.keyframe.swap(false, Ordering::AcqRel)
-                || video.needs_keyframe()
-                || last_keyframe.is_none_or(|time| time.elapsed() >= KEYFRAME_INTERVAL);
-            let Some((begin, tiles, payload)) = self.encode(&pixels, key) else {
+            let current = if pending { &pixels } else { &previous };
+            let Some(update) = self.frame(frame_id, &previous, current, recovery) else {
+                pending = false;
                 continue;
             };
             if state.done.load(Ordering::Acquire) || attempt.is_cancelled() {
                 break;
             }
-            last_sent = Some(Instant::now());
-            let report = match video.send_owned(
-                EPOCH,
-                &begin,
-                &tiles,
-                payload,
-                Duration::from_millis(750),
-                false,
-            ) {
-                Ok(report) => report,
-                Err(_) => break,
+
+            last_attempt = Some(Instant::now());
+            // Allow large raw frames to traverse slower links without exceeding
+            // the receiver's existing 15-second per-stream read deadline.
+            let budget = Duration::from_millis(750 + (update.payload.len() as u64).div_ceil(2500));
+            let result = match update.payload {
+                Cow::Borrowed(bytes) => {
+                    video.send(EPOCH, &update.begin, &update.tiles, bytes, budget, recovery)
+                }
+                Cow::Owned(bytes) => {
+                    video.send_owned(EPOCH, &update.begin, &update.tiles, bytes, budget, recovery)
+                }
             };
-            self.frame_id = self.frame_id.wrapping_add(1);
+            let Ok(report) = result else { break };
+            frame_id = frame_id.wrapping_add(1);
             if report.delivered {
-                self.previous.clear();
-                self.previous.extend_from_slice(&pixels);
-                if begin.is_keyframe() {
-                    last_keyframe = last_sent;
+                if pending {
+                    std::mem::swap(&mut previous, &mut pixels);
+                    pending = false;
                 }
             } else {
                 state.keyframe.store(true, Ordering::Release);
@@ -496,62 +500,62 @@ impl Encoder {
         Ok(())
     }
 
-    fn encode(
-        &mut self,
-        pixels: &[u8],
+    fn frame<'a>(
+        &self,
+        frame_id: u32,
+        previous: &[u8],
+        pixels: &'a [u8],
         force_key: bool,
-    ) -> Option<(FrameBegin, Vec<TileDesc>, Vec<u8>)> {
+    ) -> Option<Update<'a>> {
         let (width, height) = (usize::from(self.width), usize::from(self.height));
-        let mut tiles = Vec::new();
-        let mut payload = Vec::new();
+        let stride = width * 4;
         let dirty = if force_key {
             Vec::new()
         } else {
-            codec::detect_dirty_tiles(
-                &self.previous,
-                pixels,
-                width * 4,
-                width,
-                height,
-                codec::TILE,
-            )
+            codec::detect_dirty_tiles(previous, pixels, stride, width, height, codec::TILE)
         };
         if !force_key && dirty.is_empty() {
             return None;
         }
-        let key = force_key
-            || dirty.len() * 2 > width.div_ceil(codec::TILE) * height.div_ceil(codec::TILE);
-        if key {
-            codec::bgra_to_rgb565(pixels, width * height, &mut self.packed);
-            payload = codec::compress_frame_bounded(&self.packed, 1, self.packed.len() - 1)
-                .unwrap_or_else(|| self.packed.clone());
+        let dirty_bytes = dirty.iter().map(|&(_, _, w, h)| w * h * 4).sum();
+        let full = force_key
+            || quic::video::wire_bytes(dirty.len(), dirty_bytes)
+                >= quic::video::wire_bytes(0, pixels.len());
+        let mut tiles = Vec::new();
+        let payload = if full {
+            Cow::Borrowed(pixels)
         } else {
-            let bodies =
-                codec::compress_desktop_tiles(pixels, width * 4, &dirty, codec::FMT_RGB565, 2, 1);
-            for ((x, y, w, h), body) in dirty.into_iter().zip(bodies) {
+            tiles.reserve(dirty.len());
+            let mut raw = Vec::with_capacity(dirty_bytes);
+            for (x, y, w, h) in dirty {
+                let row_bytes = w * 4;
                 tiles.push(TileDesc {
                     x: x as u16,
                     y: y as u16,
                     w: w as u16,
                     h: h as u16,
-                    off: payload.len() as u32,
-                    len: body.len() as u32,
+                    off: raw.len() as u32,
+                    len: (row_bytes * h) as u32,
                 });
-                payload.extend_from_slice(&body);
+                for row in y..y + h {
+                    let start = row * stride + x * 4;
+                    raw.extend_from_slice(&pixels[start..start + row_bytes]);
+                }
             }
-        }
+            Cow::Owned(raw)
+        };
         let begin = FrameBegin {
-            frame_id: self.frame_id,
+            frame_id,
             width: self.width,
             height: self.height,
-            stride: u32::from(self.width) * 2,
-            fmt: codec::FMT_RGB565,
+            stride: stride as u32,
+            fmt: codec::FMT_BGRA,
             chunks: 1,
-            comp: 1,
+            comp: 0,
             crc: util::crc32(&payload),
             monitor: 0,
             ts_ms: util::now_ms(),
-            mode: if key {
+            mode: if full {
                 FrameMode::Full
             } else {
                 FrameMode::Tiles
@@ -559,6 +563,10 @@ impl Encoder {
             tile: codec::TILE as u16,
             tile_count: tiles.len() as u16,
         };
-        Some((begin, tiles, payload))
+        Some(Update {
+            begin,
+            tiles,
+            payload,
+        })
     }
 }
